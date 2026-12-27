@@ -1,5 +1,6 @@
 # Builds the gateway firmware with Meshtastic's own build action, every time Meshtastic has a new stable release (checked
-# once a day) or when started by hand (Actions > Firmware > Run workflow). Pull requests are only built.
+# once a day) or when started by hand (Actions > Firmware > Run workflow). Pull requests are only built,
+# against the release in the branch name if it is called repair/<release>.
 #
 # The result is published as a pre-release, which Lykta servers ignore, and an issue asks someone to try it. They offer
 # it to families once it is marked as the latest release.
@@ -47,7 +48,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.meshtastic || 'latest' }}
+          BRANCH: ${{ github.head_ref }}
         run: |
+          # A pull request that fits the patch to another release says which one in its branch name: repair/<release>.
+          [[ "$BRANCH" != repair/* ]] || TAG=${BRANCH#repair/}
           [ "$TAG" != latest ] || TAG=$(gh api repos/meshtastic/firmware/releases/latest --jq .tag_name)
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9a-f]+$ ]] || { echo "::error::Not a Meshtastic release: $TAG"; exit 1; }
           echo "tag=$TAG" | tee -a "$GITHUB_OUTPUT"
