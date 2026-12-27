@@ -1,5 +1,5 @@
 diff --git a/bin/readprops.py b/bin/readprops.py
-index 4b92d63..115be26 100644
+index 4b92d63dd..115be2666 100644
 --- a/bin/readprops.py
 +++ b/bin/readprops.py
 @@ -1,6 +1,8 @@
@@ -22,34 +22,37 @@ index 4b92d63..115be26 100644
      return verObj
  
 diff --git a/src/mesh/Router.cpp b/src/mesh/Router.cpp
-index 9681833..166aa93 100644
+index 1eca2d5b7..d3d026ae1 100644
 --- a/src/mesh/Router.cpp
 +++ b/src/mesh/Router.cpp
-@@ -13,6 +13,7 @@
- #include "meshUtils.h"
- #include "modules/RoutingModule.h"
+@@ -29,6 +29,7 @@
+ #include "modules/HopScalingModule.h"
+ #endif
  #if !MESHTASTIC_EXCLUDE_MQTT
 +#include "mqtt/LyktaGroup.h"
  #include "mqtt/MQTT.h"
  #endif
  #include "Default.h"
-@@ -825,6 +826,10 @@ void Router::handleReceived(meshtastic_MeshPacket *p, RxSource src)
-                 }
-                 mqtt->onSend(*p_encrypted, *p, p->channel);
-             }
+@@ -1987,8 +1988,12 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
+         if (isFromUs(p))
+             perhapsGenerateImplicitAckForOwnOverheard(p);
+         relayOpaquePacket(p);
+-        if (authVerdict == RoutingAuthVerdict::OPAQUE_RELAY_ONLY)
++        if (authVerdict == RoutingAuthVerdict::OPAQUE_RELAY_ONLY) {
+             perhapsUplinkOpaquePki(p);
 +#ifdef HAS_LYKTA_GROUP
-+            else if (decodedState == DecodeState::DECODE_FAILURE && src == RX_SRC_RADIO)
-+                lyktaGroup.onUndecoded(*p_encrypted);
++            lyktaGroup.onUndecoded(*p);
 +#endif
-         }
- #endif
++        }
+         packetPool.release(p);
+         return;
      }
 diff --git a/src/mqtt/LyktaGroup.cpp b/src/mqtt/LyktaGroup.cpp
 new file mode 100644
-index 0000000..fa58237
+index 000000000..e2e215619
 --- /dev/null
 +++ b/src/mqtt/LyktaGroup.cpp
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,190 @@
 +#include "LyktaGroup.h"
 +
 +#ifdef HAS_LYKTA_GROUP
@@ -182,9 +185,16 @@ index 0000000..fa58237
 +
 +void LyktaGroup::onUndecoded(const meshtastic_MeshPacket &p)
 +{
-+    if (!active() || p.via_mqtt || p.which_payload_variant != meshtastic_MeshPacket_encrypted_tag || !p.id || !mqtt ||
++    if (!active() || p.transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA || isFromUs(&p) ||
++        p.via_mqtt || p.which_payload_variant != meshtastic_MeshPacket_encrypted_tag || !p.id || !mqtt ||
 +        !mqtt->isConnectedDirectly() || !std::binary_search(nodes.begin(), nodes.end(), p.from))
 +        return;
++
++    // Every rebroadcast we hear gets here, so remember what we have handled.
++    const uint64_t key = (uint64_t)p.from << 32 | p.id;
++    if (std::find(std::begin(seen), std::end(seen), key) != std::end(seen))
++        return;
++    seen[seenNext++ % SEEN] = key;
 +
 +    // Only what the family needs to decrypt it. Not which gateway heard it or how strongly: that would tell the others
 +    // where we live.
@@ -235,10 +245,10 @@ index 0000000..fa58237
 +#endif
 diff --git a/src/mqtt/LyktaGroup.h b/src/mqtt/LyktaGroup.h
 new file mode 100644
-index 0000000..14d5209
+index 000000000..2926fdd62
 --- /dev/null
 +++ b/src/mqtt/LyktaGroup.h
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,61 @@
 +#pragma once
 +/* Lykta: lets this gateway pass on packets from the trackers of other families in the same group.
 + *
@@ -290,6 +300,10 @@ index 0000000..14d5209
 +    uint8_t groupKey[32] = {};
 +    std::vector<uint32_t> nodes; // sorted
 +
++    static constexpr size_t SEEN = 64;
++    uint64_t seen[SEEN] = {}; // from and id of the latest packets handled
++    size_t seenNext = 0;
++
 +    uint32_t passedOn = 0, reported = 0, lastStatus = 0;
 +    bool statusDue = false;
 +};
@@ -297,7 +311,7 @@ index 0000000..14d5209
 +extern LyktaGroup lyktaGroup;
 +#endif
 diff --git a/src/mqtt/MQTT.cpp b/src/mqtt/MQTT.cpp
-index ad1368c..77c3e90 100644
+index ee079d866..e18f0965d 100644
 --- a/src/mqtt/MQTT.cpp
 +++ b/src/mqtt/MQTT.cpp
 @@ -1,4 +1,5 @@
@@ -306,7 +320,7 @@ index ad1368c..77c3e90 100644
  #include "MeshService.h"
  #include "NodeDB.h"
  #include "PowerFSM.h"
-@@ -321,7 +322,11 @@ struct PubSubConfig {
+@@ -301,7 +302,11 @@ struct PubSubConfig {
  #if HAS_NETWORKING
  bool connectPubSub(const PubSubConfig &config, PubSubClient &pubSub, Client &client)
  {
@@ -318,7 +332,7 @@ index ad1368c..77c3e90 100644
      pubSub.setClient(client);
      pubSub.setServer(config.serverAddr.c_str(), config.serverPort);
  
-@@ -388,6 +393,11 @@ void MQTT::onReceive(char *topic, byte *payload, size_t length)
+@@ -383,6 +388,11 @@ void MQTT::onReceive(char *topic, byte *payload, size_t length)
          return;
      }
  
@@ -327,10 +341,10 @@ index ad1368c..77c3e90 100644
 +        return;
 +#endif
 +
-     // check if this is a json payload message by comparing the topic start
-     if (moduleConfig.mqtt.json_enabled && (strncmp(topic, jsonTopic.c_str(), jsonTopic.length()) == 0)) {
- #if !defined(ARCH_NRF52) || NRF52_USE_JSON
-@@ -561,6 +571,9 @@ void MQTT::reconnect()
+     onReceiveProto(topic, payload, length);
+ }
+ 
+@@ -563,6 +573,9 @@ void MQTT::reconnect()
              isConnected = true;
              publishNodeInfo();
              sendSubscriptions();
@@ -340,7 +354,7 @@ index ad1368c..77c3e90 100644
          } else {
  #if HAS_WIFI && !defined(ARCH_PORTDUINO)
              reconnectCount++;
-@@ -641,6 +654,10 @@ int32_t MQTT::runOnce()
+@@ -646,6 +659,10 @@ int32_t MQTT::runOnce()
              LOG_INFO("MQTT link not needed, drop");
              pubSub.disconnect();
          }
