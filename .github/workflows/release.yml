@@ -2,6 +2,9 @@
 # once a day) or when started by hand (Actions > Firmware > Run workflow). Pull requests are only built,
 # against the release in the branch name if it is called repair/<release>.
 #
+# Only small updates are automatic (2.7.26 to 2.7.27). A bigger one (2.7 to 2.8) can change what the code around the patch
+# means, even if the patch still fits, so it only opens an issue. Build it by hand when someone has gone through it.
+#
 # The result is published as a pre-release, which Lykta servers ignore, and an issue asks someone to try it. They offer
 # it to families once it is marked as the latest release.
 name: Firmware
@@ -37,6 +40,7 @@ jobs:
     outputs:
       build: ${{ steps.needed.outputs.build }}
       upstream: ${{ steps.upstream.outputs.tag }}
+      big: ${{ steps.upstream.outputs.big }}
       version: ${{ steps.info.outputs.version }}
       boards: ${{ steps.info.outputs.boards }}
     steps:
@@ -49,19 +53,32 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.meshtastic || 'latest' }}
           BRANCH: ${{ github.head_ref }}
+          GH_REPO: ${{ github.repository }}
         run: |
           # A pull request that fits the patch to another release says which one in its branch name: repair/<release>.
           [[ "$BRANCH" != repair/* ]] || TAG=${BRANCH#repair/}
-          [ "$TAG" != latest ] || TAG=$(gh api repos/meshtastic/firmware/releases/latest --jq .tag_name)
+          big=false
+          if [ "$TAG" = latest ]; then
+            TAG=$(gh api repos/meshtastic/firmware/releases/latest --jq .tag_name)
+            # What families have now, such as v2.7.26.54e0d8d.
+            OURS=$(gh release download --pattern manifest.json --output - | jq -r .upstream)
+            series() { cut -d. -f1,2 <<< "$1"; }
+            if [ "$(series "$TAG")" != "$(series "$OURS")" ]; then
+              if [ "$GITHUB_EVENT_NAME" = pull_request ]; then TAG=$OURS; else big=true; fi
+            fi
+          fi
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9a-f]+$ ]] || { echo "::error::Not a Meshtastic release: $TAG"; exit 1; }
-          echo "tag=$TAG" | tee -a "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7
+          [ "$big" = false ] || echo "::notice::$TAG is a big update from $OURS, so it isn't built automatically."
+          { echo "tag=$TAG"; echo "big=$big"; } | tee -a "$GITHUB_OUTPUT"
+      - if: steps.upstream.outputs.big != 'true'
+        uses: actions/checkout@v7
         with:
           repository: meshtastic/firmware
           ref: ${{ steps.upstream.outputs.tag }}
           path: meshtastic
       - name: Apply the patch and read the version
         id: info
+        if: steps.upstream.outputs.big != 'true'
         run: |
           git -C meshtastic apply "$PWD/lykta/lykta-gateway.patch"
           {
@@ -70,6 +87,7 @@ jobs:
           } | tee -a "$GITHUB_OUTPUT"
       - name: Is there anything to do?
         id: needed
+        if: steps.upstream.outputs.big != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -88,6 +106,7 @@ jobs:
     name: ${{ matrix.board.name }}
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false # show how every board does
       matrix:
         board: ${{ fromJson(needs.prepare.outputs.boards) }}
     steps:
@@ -105,7 +124,8 @@ jobs:
         with:
           pio_platform: ${{ matrix.board.platform }}
           pio_env: ${{ matrix.board.env }}
-          meshtastic_branch: master # the build tools for stable releases
+          # Meshtastic's build tools: 2.8 and later don't build with the older ones that 2.7 was released with.
+          meshtastic_branch: ${{ startsWith(needs.prepare.outputs.upstream, 'v2.7.') && 'master' || 'develop' }}
       - uses: actions/upload-artifact@v7
         with:
           name: firmware-${{ matrix.board.env }}
@@ -137,10 +157,10 @@ jobs:
           gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "$kind" \
             --title "$VERSION" --notes "Meshtastic $UPSTREAM with Lykta's group support for home gateways."
 
-  # One issue per Meshtastic release: either to try the new version, or because it couldn't be built.
+  # One issue per Meshtastic release: to try the new version, because it couldn't be built, or because it is a big update.
   report:
     needs: [prepare, build, publish]
-    if: always() && github.event_name != 'pull_request' && !inputs.live && (needs.publish.result == 'success' || contains(needs.*.result, 'failure'))
+    if: always() && github.event_name != 'pull_request' && !inputs.live && (needs.prepare.outputs.big == 'true' || needs.publish.result == 'success' || contains(needs.*.result, 'failure'))
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -156,10 +176,20 @@ jobs:
           gh issue create --title "Try $VERSION on a gateway" --body "Built from Meshtastic $TAG: $GITHUB_SERVER_URL/$GH_REPO/releases/tag/v$VERSION
 
           Families don't get it yet. When it works on a gateway, edit the release, untick **Set as a pre-release** and tick **Set as the latest release**. Lykta servers pick it up within six hours."
-      - if: needs.publish.result != 'success'
+      - if: needs.prepare.outputs.big == 'true'
+        run: |
+          title="Meshtastic $(cut -d. -f1,2 <<< "${TAG#v}") is out and needs a manual update"
+          if ! gh api "repos/$GH_REPO/issues?creator=github-actions%5Bbot%5D&state=all&per_page=100" --jq '.[].title' | grep -qxF "$title"; then
+            gh issue create --title "$title" --body "The first release is https://github.com/meshtastic/firmware/releases/tag/$TAG
+
+          Big updates aren't built or repaired automatically, even if the patch still fits: Meshtastic may have changed how packets are handled. Go through the changes, try the result on a gateway, and build it with Actions > Firmware > Run workflow.
+
+          Families keep the current version until then."
+          fi
+      - if: needs.prepare.outputs.big != 'true' && needs.publish.result != 'success'
         run: |
           title="Meshtastic ${TAG:-(unknown release)} couldn't be built"
-          if ! gh issue list --state open --limit 100 --json title --jq '.[].title' | grep -qxF "$title"; then
+          if ! gh api "repos/$GH_REPO/issues?creator=github-actions%5Bbot%5D&state=open&per_page=100" --jq '.[].title' | grep -qxF "$title"; then
             gh issue create --title "$title" --body "The patch may no longer fit, or a board failed. See $RUN
 
           Families keep the current version. The build is tried again every day."

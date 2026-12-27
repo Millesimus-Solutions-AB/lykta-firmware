@@ -47,6 +47,10 @@ Lykta servers ignore, and an issue asks you to try it.
 
 If the patch no longer fits or a board fails, nothing is published and an issue says so.
 
+Only small updates are automatic, such as 2.7.26 to 2.7.27. A bigger one, such as 2.7 to 2.8, only opens an issue, even if
+the patch still fits: Meshtastic may have changed how packets are handled. Go through the changes first, then build it by
+hand and try it on a gateway.
+
 After a change to the patch, raise `LYKTA_BUILD` in it and start the build by hand: **Actions > Firmware > Run workflow**.
 GitHub pauses the daily check if nothing has happened in the repository for 60 days; it can be switched on again under
 **Actions**.
