@@ -1,0 +1,6 @@
+# Meshtastic's source, the build tools and the result (attached to releases instead)
+/v[0-9]*/
+/.platformio/
+/dist/
+*.log
+.DS_Store

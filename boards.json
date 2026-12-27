@@ -1,0 +1,14 @@
+[
+	{"env": "heltec-v3", "platform": "esp32s3", "hw": 43, "chip": "ESP32-S3", "name": "Heltec V3", "tested": true},
+	{"env": "heltec-v4", "platform": "esp32s3", "hw": 110, "chip": "ESP32-S3", "name": "Heltec V4", "tested": false},
+	{"env": "heltec-wsl-v3", "platform": "esp32s3", "hw": 44, "chip": "ESP32-S3", "name": "Heltec Wireless Stick Lite V3", "tested": false},
+	{"env": "heltec-wireless-paper", "platform": "esp32s3", "hw": 49, "chip": "ESP32-S3", "name": "Heltec Wireless Paper", "tested": false},
+	{"env": "tbeam", "platform": "esp32", "hw": 4, "chip": "ESP32", "name": "LILYGO T-Beam", "tested": false},
+	{"env": "tbeam-s3-core", "platform": "esp32s3", "hw": 12, "chip": "ESP32-S3", "name": "LILYGO T-Beam Supreme", "tested": false},
+	{"env": "tlora-v2-1-1_6", "platform": "esp32", "hw": 3, "chip": "ESP32", "name": "LILYGO T-LoRa V2.1-1.6", "tested": false},
+	{"env": "tlora-t3s3-v1", "platform": "esp32s3", "hw": 16, "chip": "ESP32-S3", "name": "LILYGO T3-S3", "tested": false},
+	{"env": "station-g2", "platform": "esp32s3", "hw": 31, "chip": "ESP32-S3", "name": "Station G2", "tested": false},
+	{"env": "seeed-xiao-s3", "platform": "esp32s3", "hw": 81, "chip": "ESP32-S3", "name": "Seeed XIAO ESP32-S3", "tested": false},
+	{"env": "rak3312", "platform": "esp32s3", "hw": 106, "chip": "ESP32-S3", "name": "RAK3312", "tested": false},
+	{"env": "thinknode_m7", "platform": "esp32s3", "hw": 129, "chip": "ESP32-S3", "name": "ThinkNode M7", "tested": false}
+]

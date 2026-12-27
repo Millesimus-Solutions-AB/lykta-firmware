@@ -1,0 +1,353 @@
+diff --git a/bin/readprops.py b/bin/readprops.py
+index 4b92d63..115be26 100644
+--- a/bin/readprops.py
++++ b/bin/readprops.py
+@@ -1,6 +1,8 @@
+ import configparser
+ import subprocess
+ import os
++
++LYKTA_BUILD = 1
+ run_number = os.getenv('GITHUB_RUN_NUMBER', '0')
+ build_location = os.getenv('BUILD_LOCATION', 'local')
+ 
+@@ -39,6 +41,9 @@ def readProps(prefsLoc):
+         verObj["long"] = verObj["short"]
+         verObj["deb"] = "{}.{}~{}".format(verObj["short"], run_number, build_location)
+ 
++    # Lykta: shows in the apps and on the screen that this isn't the standard firmware
++    verObj["long"] = "{}.lykta{}".format(verObj["short"], LYKTA_BUILD)
++
+     # print("firmware version " + verStr)
+     return verObj
+ 
+diff --git a/src/mesh/Router.cpp b/src/mesh/Router.cpp
+index 9681833..166aa93 100644
+--- a/src/mesh/Router.cpp
++++ b/src/mesh/Router.cpp
+@@ -13,6 +13,7 @@
+ #include "meshUtils.h"
+ #include "modules/RoutingModule.h"
+ #if !MESHTASTIC_EXCLUDE_MQTT
++#include "mqtt/LyktaGroup.h"
+ #include "mqtt/MQTT.h"
+ #endif
+ #include "Default.h"
+@@ -825,6 +826,10 @@ void Router::handleReceived(meshtastic_MeshPacket *p, RxSource src)
+                 }
+                 mqtt->onSend(*p_encrypted, *p, p->channel);
+             }
++#ifdef HAS_LYKTA_GROUP
++            else if (decodedState == DecodeState::DECODE_FAILURE && src == RX_SRC_RADIO)
++                lyktaGroup.onUndecoded(*p_encrypted);
++#endif
+         }
+ #endif
+     }
+diff --git a/src/mqtt/LyktaGroup.cpp b/src/mqtt/LyktaGroup.cpp
+new file mode 100644
+index 0000000..fa58237
+--- /dev/null
++++ b/src/mqtt/LyktaGroup.cpp
+@@ -0,0 +1,183 @@
++#include "LyktaGroup.h"
++
++#ifdef HAS_LYKTA_GROUP
++#include "MQTT.h"
++#include "NodeDB.h"
++#include "RTC.h"
++#include "mesh-pb-constants.h"
++#include "mesh/Channels.h"
++#include "mesh/generated/meshtastic/mqtt.pb.h"
++#include <Throttle.h>
++#include <algorithm>
++#include <esp_random.h>
++#include <mbedtls/gcm.h>
++#include <mbedtls/md.h>
++
++LyktaGroup lyktaGroup;
++
++namespace
++{
++constexpr uint32_t STATUS_EVERY_MS = 30 * 60 * 1000, COUNT_EVERY_MS = 5 * 60 * 1000;
++constexpr size_t IV = 12, TAG = 16, OVERHEAD = 1 + IV + TAG;
++
++/// HKDF-SHA256 for one 32-byte key.
++bool hkdf(const uint8_t *secret, size_t secretLen, const char *salt, const std::string &info, uint8_t out[32])
++{
++    const mbedtls_md_info_t *sha = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
++    uint8_t prk[32];
++    std::string block = info + '\x01';
++    bool ok = mbedtls_md_hmac(sha, (const uint8_t *)salt, strlen(salt), secret, secretLen, prk) == 0 &&
++              mbedtls_md_hmac(sha, prk, sizeof(prk), (const uint8_t *)block.data(), block.size(), out) == 0;
++    memset(prk, 0, sizeof(prk));
++    return ok;
++}
++
++/// [version 1][iv 12][AES-256-GCM][tag 16], bound to the name it is sent under.
++bool seal(const uint8_t key[32], const char *name, const uint8_t *plain, size_t len, std::vector<uint8_t> &out)
++{
++    out.resize(OVERHEAD + len);
++    out[0] = 1;
++    esp_fill_random(&out[1], IV); // not random(): that is seeded, and gateways sharing a key must never repeat an IV
++    mbedtls_gcm_context ctx;
++    mbedtls_gcm_init(&ctx);
++    bool ok = mbedtls_gcm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, 256) == 0 &&
++              mbedtls_gcm_crypt_and_tag(&ctx, MBEDTLS_GCM_ENCRYPT, len, &out[1], IV, (const uint8_t *)name, strlen(name), plain,
++                                        &out[1 + IV], TAG, &out[1 + IV + len]) == 0;
++    mbedtls_gcm_free(&ctx);
++    return ok;
++}
++
++bool open(const uint8_t key[32], const char *name, const uint8_t *in, size_t len, std::vector<uint8_t> &plain)
++{
++    if (len <= OVERHEAD || in[0] != 1)
++        return false;
++    plain.resize(len - OVERHEAD);
++    mbedtls_gcm_context ctx;
++    mbedtls_gcm_init(&ctx);
++    bool ok = mbedtls_gcm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, 256) == 0 &&
++              mbedtls_gcm_auth_decrypt(&ctx, plain.size(), in + 1, IV, (const uint8_t *)name, strlen(name), in + len - TAG, TAG,
++                                       in + 1 + IV, plain.data()) == 0;
++    mbedtls_gcm_free(&ctx);
++    return ok;
++}
++
++uint32_t get32(const uint8_t *b)
++{
++    return b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24;
++}
++void put32(std::vector<uint8_t> &v, uint32_t n)
++{
++    for (int i = 0; i < 4; i++)
++        v.push_back(n >> (8 * i));
++}
++} // namespace
++
++void LyktaGroup::onConnected(PubSubClient &pubSub)
++{
++    const char *mqttRoot = moduleConfig.mqtt.root;
++    haveKey = false;
++    if (!*mqttRoot)
++        return;
++    // The family channel: the first one we uplink that has a key of its own (16 or 32 bytes, not the public one).
++    for (size_t i = 0; i < channels.getNumChannels() && !haveKey; i++) {
++        const auto &s = channels.getByIndex(i).settings;
++        if (s.uplink_enabled && (s.psk.size == 16 || s.psk.size == 32))
++            haveKey = hkdf(s.psk.bytes, s.psk.size, "lykta-gw-v1", std::string("gateway ") + mqttRoot, familyKey);
++    }
++    if (!haveKey)
++        return;
++    root = std::string(mqttRoot) + "/lykta/";
++    pubSub.subscribe((root + "gw").c_str(), 1);
++    statusDue = true;
++}
++
++bool LyktaGroup::onReceive(const char *topic, const uint8_t *payload, size_t length)
++{
++    if (root.empty() || root + "gw" != topic)
++        return false;
++    std::vector<uint8_t> plain;
++    if (!haveKey || !open(familyKey, "gw", payload, length, plain) || !applySettings(plain))
++        LOG_WARN("Lykta: ignoring settings we can't read");
++    return true;
++}
++
++/// [1][node count u16][topic length u8][topic][group key 32][node numbers u32...], little endian. No topic: no group.
++bool LyktaGroup::applySettings(const std::vector<uint8_t> &b)
++{
++    if (b.size() < 4 || b[0] != 1)
++        return false;
++    const size_t count = b[1] | b[2] << 8, topicLen = b[3];
++    if (topicLen == 0) {
++        groupTopic.clear();
++        nodes.clear();
++        memset(groupKey, 0, sizeof(groupKey));
++    } else {
++        if (count > MAX_NODES || b.size() != 4 + topicLen + sizeof(groupKey) + 4 * count)
++            return false;
++        const uint8_t *p = &b[4];
++        groupTopic.assign((const char *)p, topicLen);
++        memcpy(groupKey, p + topicLen, sizeof(groupKey));
++        p += topicLen + sizeof(groupKey);
++        nodes.resize(count);
++        for (size_t i = 0; i < count; i++)
++            nodes[i] = get32(p + 4 * i);
++        std::sort(nodes.begin(), nodes.end());
++    }
++    statusDue = true;
++    LOG_INFO("Lykta: %s, passing on %u trackers", groupTopic.empty() ? "no group" : "in a group", nodes.size());
++    return true;
++}
++
++void LyktaGroup::onUndecoded(const meshtastic_MeshPacket &p)
++{
++    if (!active() || p.via_mqtt || p.which_payload_variant != meshtastic_MeshPacket_encrypted_tag || !p.id || !mqtt ||
++        !mqtt->isConnectedDirectly() || !std::binary_search(nodes.begin(), nodes.end(), p.from))
++        return;
++
++    // Only what the family needs to decrypt it. Not which gateway heard it or how strongly: that would tell the others
++    // where we live.
++    meshtastic_MeshPacket *out = packetPool.allocZeroed();
++    if (!out)
++        return;
++    out->from = p.from;
++    out->to = p.to;
++    out->id = p.id;
++    out->channel = p.channel;
++    out->which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
++    out->encrypted = p.encrypted;
++    meshtastic_ServiceEnvelope env = meshtastic_ServiceEnvelope_init_zero;
++    env.packet = out;
++    std::vector<uint8_t> plain(meshtastic_MeshPacket_size + 8), sealed;
++    plain.resize(pb_encode_to_bytes(plain.data(), plain.size(), &meshtastic_ServiceEnvelope_msg, &env));
++    packetPool.release(out);
++
++    if (!plain.empty() && seal(groupKey, "p", plain.data(), plain.size(), sealed) &&
++        mqtt->publish((groupTopic + "/p").c_str(), sealed.data(), sealed.size(), false)) {
++        passedOn++;
++        LOG_INFO("Lykta: passed on a packet from 0x%x", p.from);
++    }
++}
++
++void LyktaGroup::loop()
++{
++    if (haveKey && (statusDue || !Throttle::isWithinTimespanMs(lastStatus, STATUS_EVERY_MS) ||
++                    (passedOn != reported && !Throttle::isWithinTimespanMs(lastStatus, COUNT_EVERY_MS))))
++        sendStatus();
++}
++
++/// [1][flags u8: 1 = in a group][node number u32][packets passed on u32][time u32][firmware version]
++void LyktaGroup::sendStatus()
++{
++    statusDue = false;
++    lastStatus = millis();
++    reported = passedOn;
++    std::vector<uint8_t> b = {1, (uint8_t)(groupTopic.empty() ? 0 : 1)}, sealed;
++    put32(b, nodeDB->getNodeNum());
++    put32(b, passedOn);
++    put32(b, getValidTime(RTCQualityFromNet));
++    for (const char *v = optstr(APP_VERSION); *v; v++)
++        b.push_back(*v);
++    if (seal(familyKey, "fw", b.data(), b.size(), sealed))
++        mqtt->publish((root + "fw").c_str(), sealed.data(), sealed.size(), true);
++}
++#endif
+diff --git a/src/mqtt/LyktaGroup.h b/src/mqtt/LyktaGroup.h
+new file mode 100644
+index 0000000..14d5209
+--- /dev/null
++++ b/src/mqtt/LyktaGroup.h
+@@ -0,0 +1,57 @@
++#pragma once
++/* Lykta: lets this gateway pass on packets from the trackers of other families in the same group.
++ *
++ * Standard firmware only uplinks channels it has the key for. With this, packets we can't decrypt are also uplinked, but
++ * only from node numbers the family's Lykta app has listed, and sealed with the group's key.
++ *
++ * Nothing is set up over USB and nothing is stored in flash. The app publishes the settings, sealed with a key derived
++ * from the family's channel key, as a retained message below our own MQTT root:
++ *   <root>/lykta/gw   app -> gateway: the group's topic and key, and the node numbers to pass on
++ *   <root>/lykta/fw   gateway -> app: "I run Lykta firmware", and how many packets were passed on
++ *   <group>/p         gateway -> the group's apps: a packet, still encrypted with its own family's key
++ */
++#include "configuration.h"
++
++#if defined(ARCH_ESP32) && HAS_NETWORKING && !MESHTASTIC_EXCLUDE_MQTT
++#define HAS_LYKTA_GROUP 1
++
++#include "mesh/generated/meshtastic/mesh.pb.h"
++#include <PubSubClient.h>
++#include <string>
++#include <vector>
++
++class LyktaGroup
++{
++  public:
++    static constexpr size_t MAX_NODES = 900;
++    /// MQTT receive buffer needed for a full settings message.
++    static constexpr size_t RX_BUFFER = 4096;
++
++    /// The MQTT connection is up: derive the family's key and subscribe to our settings.
++    void onConnected(PubSubClient &pubSub);
++    /// Returns true if the message was for us.
++    bool onReceive(const char *topic, const uint8_t *payload, size_t length);
++    /// A packet arrived over the air that we have no key for.
++    void onUndecoded(const meshtastic_MeshPacket &p);
++    /// Called while connected: sends our status when it is due.
++    void loop();
++
++  private:
++    bool active() const { return !groupTopic.empty() && !nodes.empty(); }
++    bool applySettings(const std::vector<uint8_t> &plain);
++    void sendStatus();
++
++    std::string root; // <mqtt root>/lykta/
++    uint8_t familyKey[32] = {};
++    bool haveKey = false;
++
++    std::string groupTopic;
++    uint8_t groupKey[32] = {};
++    std::vector<uint32_t> nodes; // sorted
++
++    uint32_t passedOn = 0, reported = 0, lastStatus = 0;
++    bool statusDue = false;
++};
++
++extern LyktaGroup lyktaGroup;
++#endif
+diff --git a/src/mqtt/MQTT.cpp b/src/mqtt/MQTT.cpp
+index ad1368c..77c3e90 100644
+--- a/src/mqtt/MQTT.cpp
++++ b/src/mqtt/MQTT.cpp
+@@ -1,4 +1,5 @@
+ #include "MQTT.h"
++#include "LyktaGroup.h"
+ #include "MeshService.h"
+ #include "NodeDB.h"
+ #include "PowerFSM.h"
+@@ -321,7 +322,11 @@ struct PubSubConfig {
+ #if HAS_NETWORKING
+ bool connectPubSub(const PubSubConfig &config, PubSubClient &pubSub, Client &client)
+ {
++#ifdef HAS_LYKTA_GROUP
++    pubSub.setBufferSize(LyktaGroup::RX_BUFFER, 1024);
++#else
+     pubSub.setBufferSize(1024, 1024);
++#endif
+     pubSub.setClient(client);
+     pubSub.setServer(config.serverAddr.c_str(), config.serverPort);
+ 
+@@ -388,6 +393,11 @@ void MQTT::onReceive(char *topic, byte *payload, size_t length)
+         return;
+     }
+ 
++#ifdef HAS_LYKTA_GROUP
++    if (lyktaGroup.onReceive(topic, payload, length))
++        return;
++#endif
++
+     // check if this is a json payload message by comparing the topic start
+     if (moduleConfig.mqtt.json_enabled && (strncmp(topic, jsonTopic.c_str(), jsonTopic.length()) == 0)) {
+ #if !defined(ARCH_NRF52) || NRF52_USE_JSON
+@@ -561,6 +571,9 @@ void MQTT::reconnect()
+             isConnected = true;
+             publishNodeInfo();
+             sendSubscriptions();
++#ifdef HAS_LYKTA_GROUP
++            lyktaGroup.onConnected(pubSub);
++#endif
+         } else {
+ #if HAS_WIFI && !defined(ARCH_PORTDUINO)
+             reconnectCount++;
+@@ -641,6 +654,10 @@ int32_t MQTT::runOnce()
+             LOG_INFO("MQTT link not needed, drop");
+             pubSub.disconnect();
+         }
++#ifdef HAS_LYKTA_GROUP
++        else
++            lyktaGroup.loop();
++#endif
+ 
+         powerFSM.trigger(EVENT_CONTACT_FROM_PHONE); // Suppress entering light sleep (because that would turn off bluetooth)
+         return 20;

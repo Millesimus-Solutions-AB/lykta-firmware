@@ -1,0 +1,107 @@
+# Builds the gateway firmware with Meshtastic's own build action and publishes it as a release, where Lykta servers
+# find it. Start it by hand: Actions > Firmware > Run workflow. Pull requests are only built, not published.
+name: Firmware
+run-name: ${{ github.event_name == 'pull_request' && 'Check' || 'Build and publish' }}
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      upstream: ${{ steps.info.outputs.upstream }}
+      version: ${{ steps.info.outputs.version }}
+      boards: ${{ steps.info.outputs.boards }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: lykta
+      - id: upstream
+        run: echo "tag=$(cat lykta/MESHTASTIC_VERSION)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: meshtastic/firmware
+          ref: ${{ steps.upstream.outputs.tag }}
+          path: meshtastic
+      - name: Apply the patch and read the version
+        id: info
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          git -C meshtastic apply "$PWD/lykta/lykta-gateway.patch"
+          {
+            echo "upstream=$TAG"
+            echo "version=$(cd meshtastic && python3 bin/buildinfo.py long)"
+            echo "boards=$(jq -c . lykta/boards.json)"
+          } | tee -a "$GITHUB_OUTPUT"
+      - name: Stop if this version is already published
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.info.outputs.version }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::$TAG is already published. Raise LYKTA_BUILD in the patch, or change MESHTASTIC_VERSION."
+            exit 1
+          fi
+
+  build:
+    needs: prepare
+    name: ${{ matrix.board.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        board: ${{ fromJson(needs.prepare.outputs.boards) }}
+    steps:
+      # Meshtastic's action builds what is at the top of the workspace.
+      - uses: actions/checkout@v7
+        with:
+          repository: meshtastic/firmware
+          ref: ${{ needs.prepare.outputs.upstream }}
+          submodules: recursive
+      - uses: actions/checkout@v7
+        with:
+          path: lykta
+      - run: git apply lykta/lykta-gateway.patch
+      - uses: meshtastic/gh-action-firmware@9501eb60244dda78568db94ab3e37207cf8765ec # main, 2026-12-11
+        with:
+          pio_platform: ${{ matrix.board.platform }}
+          pio_env: ${{ matrix.board.env }}
+          meshtastic_branch: master # the 2.7 series
+      - uses: actions/upload-artifact@v7
+        with:
+          name: firmware-${{ matrix.board.env }}
+          path: release/firmware-${{ matrix.board.env }}-${{ needs.prepare.outputs.version }}.bin
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: built
+      - run: python3 package.py built "$VERSION" "$UPSTREAM"
+      - name: Publish
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "$VERSION" --notes "Meshtastic $UPSTREAM with Lykta's group support for home gateways."
