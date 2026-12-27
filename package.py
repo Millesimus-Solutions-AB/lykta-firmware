@@ -29,6 +29,6 @@ for b in json.loads((here / "boards.json").read_text()):
 manifest = {"version": version, "upstream": upstream, "address": 0x10000, "images": images}
 (dist / "manifest.json").write_text(json.dumps(manifest, indent="\t") + "\n")
 # GPL-3.0: the source follows the program.
-for f in ("lykta-gateway.patch", "build.sh", "package.py", "boards.json", "MESHTASTIC_VERSION", "LICENSE"):
+for f in ("lykta-gateway.patch", "build.sh", "package.py", "boards.json", "LICENSE"):
     shutil.copy(here / f, dist)
 print(f"{version}: {len(images)} boards")

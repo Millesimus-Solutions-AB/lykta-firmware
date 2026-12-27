@@ -37,13 +37,19 @@ tried.
 
 ## Releasing
 
-GitHub builds and publishes the firmware: **Actions > Firmware > Run workflow**. It uses
-[Meshtastic's own build action](https://github.com/meshtastic/gh-action-firmware), one job per board, and publishes only
-if every board was built. Lykta servers look for a new release every six hours and then offer it in the app, so try a
-new version on a gateway first (build it with `./build.sh`, or take it from a pull request's build).
+GitHub checks once a day for a new stable Meshtastic release, adds the patch and builds every board with
+[Meshtastic's own build action](https://github.com/meshtastic/gh-action-firmware). The result is a **pre-release**, which
+Lykta servers ignore, and an issue asks you to try it.
 
-- **New Meshtastic version:** change `MESHTASTIC_VERSION`. The build stops if the patch no longer fits.
-- **Change to the patch:** raise `LYKTA_BUILD` in it.
+1. Try it on a gateway.
+2. Edit the release: untick **Set as a pre-release** and tick **Set as the latest release**.
+3. Lykta servers fetch it within six hours and offer it in the app.
+
+If the patch no longer fits or a board fails, nothing is published and an issue says so.
+
+After a change to the patch, raise `LYKTA_BUILD` in it and start the build by hand: **Actions > Firmware > Run workflow**.
+GitHub pauses the daily check if nothing has happened in the repository for 60 days; it can be switched on again under
+**Actions**.
 
 Each release holds one program per board, `manifest.json`, and the source that has to follow them. The programs are
 written at `0x10000`, like the official updater does, so the radio keeps its settings.

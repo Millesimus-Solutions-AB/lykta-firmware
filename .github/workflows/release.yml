@@ -1,10 +1,23 @@
-# Builds the gateway firmware with Meshtastic's own build action and publishes it as a release, where Lykta servers
-# find it. Start it by hand: Actions > Firmware > Run workflow. Pull requests are only built, not published.
+# Builds the gateway firmware with Meshtastic's own build action, every time Meshtastic has a new stable release (checked
+# once a day) or when started by hand (Actions > Firmware > Run workflow). Pull requests are only built.
+#
+# The result is published as a pre-release, which Lykta servers ignore, and an issue asks someone to try it. They offer
+# it to families once it is marked as the latest release.
 name: Firmware
 run-name: ${{ github.event_name == 'pull_request' && 'Check' || 'Build and publish' }}
 
 on:
+  schedule:
+    - cron: "17 5 * * *"
   workflow_dispatch:
+    inputs:
+      meshtastic:
+        description: Meshtastic release (such as v2.7.26.54e0d8d), or latest
+        default: latest
+      live:
+        description: Offer it to families right away, without trying it first
+        type: boolean
+        default: false
   pull_request:
 
 permissions:
@@ -17,16 +30,27 @@ concurrency:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
     outputs:
-      upstream: ${{ steps.info.outputs.upstream }}
+      build: ${{ steps.needed.outputs.build }}
+      upstream: ${{ steps.upstream.outputs.tag }}
       version: ${{ steps.info.outputs.version }}
       boards: ${{ steps.info.outputs.boards }}
     steps:
       - uses: actions/checkout@v7
         with:
           path: lykta
-      - id: upstream
-        run: echo "tag=$(cat lykta/MESHTASTIC_VERSION)" >> "$GITHUB_OUTPUT"
+      - name: Find the Meshtastic release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.meshtastic || 'latest' }}
+        run: |
+          [ "$TAG" != latest ] || TAG=$(gh api repos/meshtastic/firmware/releases/latest --jq .tag_name)
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9a-f]+$ ]] || { echo "::error::Not a Meshtastic release: $TAG"; exit 1; }
+          echo "tag=$TAG" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
           repository: meshtastic/firmware
@@ -34,28 +58,29 @@ jobs:
           path: meshtastic
       - name: Apply the patch and read the version
         id: info
-        env:
-          TAG: ${{ steps.upstream.outputs.tag }}
         run: |
           git -C meshtastic apply "$PWD/lykta/lykta-gateway.patch"
           {
-            echo "upstream=$TAG"
             echo "version=$(cd meshtastic && python3 bin/buildinfo.py long)"
             echo "boards=$(jq -c . lykta/boards.json)"
           } | tee -a "$GITHUB_OUTPUT"
-      - name: Stop if this version is already published
-        if: github.event_name != 'pull_request'
+      - name: Is there anything to do?
+        id: needed
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v${{ steps.info.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.info.outputs.version }}
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::$TAG is already published. Raise LYKTA_BUILD in the patch, or change MESHTASTIC_VERSION."
-            exit 1
+          build=true
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] && gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "::notice::$VERSION is already built. After a change to the patch, raise LYKTA_BUILD in it."
+            build=false
           fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
+    if: needs.prepare.outputs.build == 'true'
     name: ${{ matrix.board.name }}
     runs-on: ubuntu-latest
     strategy:
@@ -76,7 +101,7 @@ jobs:
         with:
           pio_platform: ${{ matrix.board.platform }}
           pio_env: ${{ matrix.board.env }}
-          meshtastic_branch: master # the 2.7 series
+          meshtastic_branch: master # the build tools for stable releases
       - uses: actions/upload-artifact@v7
         with:
           name: firmware-${{ matrix.board.env }}
@@ -102,6 +127,36 @@ jobs:
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
+          LIVE: ${{ inputs.live }}
         run: |
-          gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+          if [ "$LIVE" = true ]; then kind=--latest; else kind=--prerelease; fi
+          gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "$kind" \
             --title "$VERSION" --notes "Meshtastic $UPSTREAM with Lykta's group support for home gateways."
+
+  # One issue per Meshtastic release: either to try the new version, or because it couldn't be built.
+  report:
+    needs: [prepare, build, publish]
+    if: always() && github.event_name != 'pull_request' && !inputs.live && (needs.publish.result == 'success' || contains(needs.*.result, 'failure'))
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.upstream }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - if: needs.publish.result == 'success'
+        run: |
+          gh issue create --title "Try $VERSION on a gateway" --body "Built from Meshtastic $TAG: $GITHUB_SERVER_URL/$GH_REPO/releases/tag/v$VERSION
+
+          Families don't get it yet. When it works on a gateway, edit the release, untick **Set as a pre-release** and tick **Set as the latest release**. Lykta servers pick it up within six hours."
+      - if: needs.publish.result != 'success'
+        run: |
+          title="Meshtastic ${TAG:-(unknown release)} couldn't be built"
+          if ! gh issue list --state open --limit 100 --json title --jq '.[].title' | grep -qxF "$title"; then
+            gh issue create --title "$title" --body "The patch may no longer fit, or a board failed. See $RUN
+
+          Families keep the current version. The build is tried again every day."
+          fi
