@@ -41,7 +41,7 @@ GitHub checks once a day for a new stable Meshtastic release, adds the patch and
 [Meshtastic's own build action](https://github.com/meshtastic/gh-action-firmware). The result is a **pre-release**, which
 Lykta servers ignore, and an issue asks you to try it.
 
-1. Try it on a gateway.
+1. Approve the publishing: GitHub asks for it, because this step uses the signing key. Then try the result on a gateway.
 2. Edit the release: untick **Set as a pre-release** and tick **Set as the latest release**.
 3. Lykta servers fetch it within six hours and offer it in the app.
 
@@ -58,6 +58,17 @@ GitHub pauses the daily check if nothing has happened in the repository for 60 d
 Each release holds one program per board, `manifest.json`, and the source that has to follow them. The programs are
 written at `0x10000`, like the official updater does, so the radio keeps its settings.
 
+## Signing
+
+`manifest.json` lists every program and its checksum, and is signed with our key (`manifest.json.sig`, Ed25519). The Lykta
+app only installs firmware whose list has a valid signature, so someone who can publish a release here, but doesn't have
+the key, can't get their own program onto families' gateways.
+
+- The public key is in `signing-key.pub` here, and in the app (`KEYS` in `src/lib/flash.ts`).
+- The private key is the secret `FIRMWARE_SIGNING_KEY` in the environment **release** (Settings > Environments). Require
+  a reviewer there, and allow only the branch `main`. Keep a copy offline.
+- To change keys, add the new one to the app next to the old, and remove the old when no release needs it.
+
 ## Building on your own computer
 
 ```bash
@@ -65,7 +76,7 @@ written at `0x10000`, like the official updater does, so the radio keeps its set
 ```
 
 All boards take about half an hour. It needs [PlatformIO](https://platformio.org), and downloads about 1 GB of tools to
-this folder the first time. The result ends up in `dist/`.
+this folder the first time. The result ends up in `dist/`. The app only installs it once it is signed: `./sign.sh <key>`.
 
 ## Going back to standard Meshtastic
 
