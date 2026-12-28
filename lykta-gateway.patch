@@ -1,5 +1,5 @@
 diff --git a/bin/readprops.py b/bin/readprops.py
-index 4b92d63..115be26 100644
+index 4b92d63..cda7912 100644
 --- a/bin/readprops.py
 +++ b/bin/readprops.py
 @@ -1,6 +1,8 @@
@@ -7,7 +7,7 @@ index 4b92d63..115be26 100644
  import subprocess
  import os
 +
-+LYKTA_BUILD = 1
++LYKTA_BUILD = 2
  run_number = os.getenv('GITHUB_RUN_NUMBER', '0')
  build_location = os.getenv('BUILD_LOCATION', 'local')
  
@@ -46,10 +46,10 @@ index 9681833..166aa93 100644
      }
 diff --git a/src/mqtt/LyktaGroup.cpp b/src/mqtt/LyktaGroup.cpp
 new file mode 100644
-index 0000000..fa58237
+index 0000000..117b69c
 --- /dev/null
 +++ b/src/mqtt/LyktaGroup.cpp
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,200 @@
 +#include "LyktaGroup.h"
 +
 +#ifdef HAS_LYKTA_GROUP
@@ -84,12 +84,29 @@ index 0000000..fa58237
 +    return ok;
 +}
 +
++/// An IV must never be used twice with the same key. The chip's random numbers are only guaranteed while WiFi or Bluetooth
++/// is on, and a gateway on Ethernet can have both off. So the message is mixed in: with bad random numbers, only an
++/// identical message could get the same IV, and that gives nothing away.
++bool makeIv(const uint8_t key[32], const char *name, const uint8_t *plain, size_t len, uint8_t iv[IV])
++{
++    uint8_t ivKey[32], mac[32];
++    std::vector<uint8_t> in(32);
++    esp_fill_random(in.data(), in.size()); // not random(): that is seeded
++    in.insert(in.end(), plain, plain + len);
++    bool ok = hkdf(key, 32, "lykta-iv-v1", name, ivKey) &&
++              mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), ivKey, sizeof(ivKey), in.data(), in.size(), mac) == 0;
++    memcpy(iv, mac, IV);
++    memset(ivKey, 0, sizeof(ivKey));
++    return ok;
++}
++
 +/// [version 1][iv 12][AES-256-GCM][tag 16], bound to the name it is sent under.
 +bool seal(const uint8_t key[32], const char *name, const uint8_t *plain, size_t len, std::vector<uint8_t> &out)
 +{
 +    out.resize(OVERHEAD + len);
 +    out[0] = 1;
-+    esp_fill_random(&out[1], IV); // not random(): that is seeded, and gateways sharing a key must never repeat an IV
++    if (!makeIv(key, name, plain, len, &out[1]))
++        return false;
 +    mbedtls_gcm_context ctx;
 +    mbedtls_gcm_init(&ctx);
 +    bool ok = mbedtls_gcm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, 256) == 0 &&
